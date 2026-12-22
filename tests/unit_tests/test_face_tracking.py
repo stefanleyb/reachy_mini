@@ -1248,3 +1248,23 @@ def test_all_changes_together_follow_a_short_call(
     assert _pitch_deg(heard[0]) == pytest.approx(12.0, abs=1e-6)
     assert max(_pitch_deg(t) for t in heard) == pytest.approx(25.0)
     assert len(heard) >= 40
+
+
+def test_faces_in_view_but_not_followed_are_known(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second face in the picture is remembered while the head stays on the first."""
+    worker, tracker, clock, reading = _voice_worker(
+        monkeypatch, frozenset({"known_faces"})
+    )
+    followed = _face_at_pixel(50.0)
+    other = _face_at_pixel(_pixel_for(-25.0))
+    target = _frame(worker, tracker, clock, reading, 0.0, [followed, other], None)
+    assert target.detected
+    assert np.degrees(
+        np.arctan2(target.rotation[1, 0], target.rotation[0, 0])
+    ) == pytest.approx(0.0, abs=1e-6)  # the head stays on the followed face
+    assert worker._face_known_near(float(np.radians(-25.0)), clock.now)
+    # The head turns away: that place stays known for 5 min.
+    _frame(worker, tracker, clock, reading, 60.0, [], None, 90.0)
+    assert worker._face_known_near(float(np.radians(-25.0)), clock.now)
