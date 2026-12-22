@@ -340,6 +340,7 @@ class _Clock:
 
 def _voice_worker(
     monkeypatch: pytest.MonkeyPatch,
+    changes: frozenset[str] = frozenset(),
 ) -> tuple[_DetectionWorker, FaceTracker, _Clock, list[object]]:
     """Worker with a fake clock and a settable DoA reading."""
     clock = _Clock()
@@ -354,6 +355,7 @@ def _voice_worker(
         tracker._pose_history,
         None,
         lambda: reading[0],  # type: ignore[arg-type, return-value]
+        changes,
     )
     return worker, tracker, clock, reading
 
@@ -1096,3 +1098,153 @@ def test_pose_history_ignores_repeated_or_older_samples() -> None:
     assert [t for t, _ in history._entries] == [10.00, 10.02]
     rotation = history.at(10.01)
     assert rotation is not None and _yaw_of(rotation) == pytest.approx(5.0, abs=0.01)
+
+
+# Proposed voice changes (REACHY_VOICE_CHANGES), each on its own.
+
+
+def _pitch_deg(target: TrackingTarget) -> float:
+    return float(np.degrees(np.arcsin(target.rotation[2, 0])))
+
+
+def test_voice_changes_are_read_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Names, "all", and unknown names (ignored) in REACHY_VOICE_CHANGES."""
+    monkeypatch.delenv(face_tracking.VOICE_CHANGES_ENV, raising=False)
+    assert face_tracking.voice_changes_from_env() == frozenset()
+    monkeypatch.setenv(face_tracking.VOICE_CHANGES_ENV, "window, search_high,nope")
+    assert face_tracking.voice_changes_from_env() == {"window", "search_high"}
+    monkeypatch.setenv(face_tracking.VOICE_CHANGES_ENV, "all")
+    assert face_tracking.voice_changes_from_env() == set(face_tracking.VOICE_CHANGES)
+
+
+def _broken_speech_takeover(
+    monkeypatch: pytest.MonkeyPatch, changes: frozenset[str]
+) -> int | None:
+    """Frame (0.1 s each) at which broken side speech takes the head from a silent face."""
+    worker, tracker, clock, reading = _voice_worker(monkeypatch, changes)
+    silent = _face_at_pixel(50.0)
+    for k in range(100):
+        talking = k % 23 < 6  # 0.6 s of speech, 1.7 s of pause, as on the robot
+        target = _frame(
+            worker,
+            tracker,
+            clock,
+            reading,
+            k / 10,
+            [silent],
+            _VOICE_60_LEFT if talking else None,
+        )
+        if target.heard:
+            return k
+    return None
+
+
+def test_window_broken_speech_takes_the_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Speech in bits from aside: the window turns in its 2nd burst, the PR's rule never."""
+    assert _broken_speech_takeover(monkeypatch, frozenset()) is None
+    k = _broken_speech_takeover(monkeypatch, frozenset({"window"}))
+    assert k is not None and 23 <= k <= 29
+
+
+def _steady_speech_takeover(
+    monkeypatch: pytest.MonkeyPatch, changes: frozenset[str], known_deg: float | None
+) -> int:
+    """Frame at which steady side speech takes the head, a face known at ``known_deg``."""
+    worker, tracker, clock, reading = _voice_worker(monkeypatch, changes)
+    if known_deg is not None:
+        worker._known_faces = [(float(np.radians(known_deg)), 100.0)]
+    silent = _face_at_pixel(50.0)
+    for k in range(40):
+        target = _frame(
+            worker, tracker, clock, reading, k / 10, [silent], _VOICE_60_LEFT
+        )
+        if target.heard:
+            return k
+    raise AssertionError("never took the head")
+
+
+def test_known_face_makes_a_voice_take_the_head_sooner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A voice where a face was seen needs 0.5 s instead of 1 s; elsewhere, no change."""
+    both = frozenset({"window", "known_faces"})
+    plain = _steady_speech_takeover(monkeypatch, frozenset({"window"}), 60.0)
+    known = _steady_speech_takeover(monkeypatch, both, 60.0)
+    far = _steady_speech_takeover(monkeypatch, both, -60.0)
+    assert known <= 5 < plain
+    assert far == plain
+
+
+def test_known_faces_are_merged_and_forgotten(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One place per 20 degrees; a place unseen for 5 min is forgotten."""
+    worker, *_ = _voice_worker(monkeypatch, frozenset({"known_faces"}))
+    worker._note_known_faces([_seen(_BIG, 60.0)], 0.0)
+    worker._note_known_faces([_seen(_BIG, 70.0)], 10.0)
+    assert len(worker._known_faces) == 1
+    assert worker._face_known_near(float(np.radians(80.0)), 10.0)
+    assert worker._face_known_near(float(np.radians(70.0)), 310.0)
+    assert not worker._face_known_near(float(np.radians(70.0)), 311.0)
+    assert not worker._face_known_near(float(np.radians(-30.0)), 10.0)
+
+
+def _short_call(
+    monkeypatch: pytest.MonkeyPatch, changes: frozenset[str]
+) -> list[TrackingTarget]:
+    """0.7 s of speech from aside, no face, then silence for 6 s."""
+    worker, tracker, clock, reading = _voice_worker(monkeypatch, changes)
+    return [
+        _frame(
+            worker,
+            tracker,
+            clock,
+            reading,
+            k / 10,
+            [],
+            _VOICE_60_LEFT if k < 7 else None,
+        )
+        for k in range(70)
+    ]
+
+
+def test_a_short_call_gets_a_full_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    """After a short call the search still tilts up and holds; the PR's drops at once."""
+    plain = _short_call(monkeypatch, frozenset())
+    assert not any(t.heard for t in plain[7:])
+    finished = _short_call(monkeypatch, frozenset({"finish_search"}))
+    heard = [k for k, t in enumerate(finished) if t.heard]
+    assert heard[0] == 4  # speech counts after 0.4 s, as before
+    # Level 1.5 s, tilt 1.25 s, hold 2 s: it ends about 4.75 s after it began.
+    assert heard == list(range(4, heard[-1] + 1)) and 50 <= heard[-1] <= 53
+    assert max(_pitch_deg(finished[k]) for k in heard) == pytest.approx(25.0)
+    yaw = np.radians(60.0)
+    last = finished[heard[-1]]
+    assert np.degrees(np.arctan2(last.rotation[1, 0], last.rotation[0, 0])) == (
+        pytest.approx(np.degrees(yaw), abs=1e-6)
+    )
+
+
+def test_a_high_search_turns_looking_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The search turns 12 deg up rather than level, then tilts up to 25 deg."""
+    worker, tracker, clock, reading = _voice_worker(
+        monkeypatch, frozenset({"search_high"})
+    )
+    targets = [
+        _frame(worker, tracker, clock, reading, k / 10, [], _VOICE_60_LEFT)
+        for k in range(40)
+    ]
+    ups = [_pitch_deg(t) for t in targets if t.heard]
+    assert ups[:10] == pytest.approx([12.0] * 10, abs=1e-6)
+    assert ups == sorted(ups) and ups[-1] == pytest.approx(25.0, abs=1e-6)
+
+
+def test_all_changes_together_follow_a_short_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With everything on, a short call from aside still gets a full, high search."""
+    finished = _short_call(monkeypatch, frozenset(face_tracking.VOICE_CHANGES))
+    heard = [t for t in finished if t.heard]
+    assert _pitch_deg(heard[0]) == pytest.approx(12.0, abs=1e-6)
+    assert max(_pitch_deg(t) for t in heard) == pytest.approx(25.0)
+    assert len(heard) >= 40

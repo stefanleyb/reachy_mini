@@ -153,6 +153,53 @@ _VOICE_MUTE_S = 30.0
 # steady speech ~0.3 rad left of the axis.
 _VOICE_UP_RAD = 0.2
 
+# Proposed changes, tested on a Wireless (2026-12-15/16). Each is switched on by
+# name in REACHY_VOICE_CHANGES (comma-separated, or "all"); none keeps the
+# behaviour above.
+VOICE_CHANGES_ENV = "REACHY_VOICE_CHANGES"
+VOICE_CHANGES = ("window", "known_faces", "finish_search", "search_high")
+# window: the array flags a person's speech in broken bits (about half of it),
+# so "2 s with no gap over 1.5 s" kept restarting and the robot took 10-100 s to
+# leave a silent face for a talking person. Instead a side voice takes the head
+# once it has spoken _VOICE_WINDOW_NEED_S within the last _VOICE_WINDOW_S, pauses
+# included; readings within _VOICE_WINDOW_AGREE_DEG count as the same voice.
+_VOICE_WINDOW_S = 4.0
+_VOICE_WINDOW_NEED_S = 1.0
+_VOICE_WINDOW_AGREE_DEG = 20.0
+# One reading never counts for more than this (a gap in readings is not speech).
+_VOICE_WINDOW_READING_MAX_S = 0.15
+# known_faces: with the window, a voice within _VOICE_MATCH_DEG of where a face
+# was seen in the last _KNOWN_FACE_S needs only _KNOWN_FACE_NEED_S: someone is
+# known to be there. Faces closer than _KNOWN_FACE_MERGE_DEG are one place.
+_KNOWN_FACE_S = 300.0
+_KNOWN_FACE_NEED_S = 0.5
+_KNOWN_FACE_MERGE_DEG = 20.0
+# finish_search: once a voice leads the head, the search (turn, tilt up, find)
+# runs to its end with no more speech needed. Without it, the search moves only
+# while a side voice keeps coming in; facing the talker makes their voice "ahead"
+# (ignored), so a short call let the head drift back before it looked up.
+# search_high: the search turns looking this far up instead of level (faces
+# found by searches were 8-17 deg above level), so the head no longer dips
+# before tilting up.
+_VOICE_SEARCH_START_RAD = math.radians(12.0)
+
+
+def voice_changes_from_env() -> frozenset[str]:
+    """Return the proposed voice changes switched on in ``REACHY_VOICE_CHANGES``."""
+    names = {
+        n.strip() for n in os.environ.get(VOICE_CHANGES_ENV, "").split(",") if n.strip()
+    }
+    if "all" in names:
+        return frozenset(VOICE_CHANGES)
+    unknown = names - set(VOICE_CHANGES)
+    if unknown:
+        logger.warning(
+            "Face tracking: unknown voice changes %s (known: %s).",
+            ", ".join(sorted(unknown)),
+            ", ".join(VOICE_CHANGES),
+        )
+    return frozenset(names & set(VOICE_CHANGES))
+
 
 class _RateGate:
     """Time-based frame gate allowing at most ``fps`` detections per second.
@@ -505,6 +552,7 @@ class _DetectionWorker:
         pose_history: _PoseHistory | None = None,
         frame_timestamp_lookup: Callable[[int], float | None] | None = None,
         doa_lookup: Callable[[], tuple[float, bool, float] | None] | None = None,
+        voice_changes: frozenset[str] | None = None,
     ) -> None:
         """Wire the worker to its camera specs, tracker, and control events.
 
@@ -513,7 +561,9 @@ class _DetectionWorker:
         paired with the head orientation at its capture time; without them,
         with the latest published orientation. ``doa_lookup`` returns the
         latest ``(angle, speech, read time)`` from the mic array; it needs
-        ``pose_history`` too.
+        ``pose_history`` too. ``voice_changes`` names the proposed changes
+        on (see ``VOICE_CHANGES``); by default they are read from the
+        environment.
         """
         self._camera_specs = camera_specs
         self._tracker = tracker
@@ -538,6 +588,17 @@ class _DetectionWorker:
         self._voice_search: tuple[float, float, float] | None = None
         # (world yaw, until) of a voice that showed no face.
         self._muted_voice: tuple[float, float] | None = None
+        self._changes = (
+            voice_changes_from_env() if voice_changes is None else voice_changes
+        )
+        if self._changes:
+            logger.info(
+                "Face tracking: voice changes on: %s.", ", ".join(sorted(self._changes))
+            )
+        # window: speech readings from aside, (time, world yaw).
+        self._side_speech: deque[tuple[float, float]] = deque()
+        # known_faces: (world yaw, last seen) of places where faces were seen.
+        self._known_faces: list[tuple[float, float]] = []
 
     def _hear(self) -> tuple[float, float, float, bool] | None:
         """Return ``(world yaw, run start, time, in view)`` for new sustained speech, else None."""
@@ -557,6 +618,8 @@ class _DetectionWorker:
         head = self._pose_history.at(t)
         if head is None:
             return None
+        if "window" in self._changes:
+            self._note_side_speech(angle, speech, t, head)
         run = self._speech.update(angle, speech, t, head)
         if run is None:
             return None
@@ -569,6 +632,74 @@ class _DetectionWorker:
             return None
         self._voice = (run[0], t)
         return run[0], run[1], t, run[2]
+
+    def _note_side_speech(
+        self, angle: float, speech: bool, t: float, head: NDArray[np.float64]
+    ) -> None:
+        """Keep the last ``_VOICE_WINDOW_S`` of speech readings from outside the view."""
+        while self._side_speech and t - self._side_speech[0][0] > _VOICE_WINDOW_S:
+            self._side_speech.popleft()
+        if (
+            speech
+            and 0.0 < angle < math.pi
+            and abs(angle - math.pi / 2) >= _VOICE_IN_VIEW_RAD
+        ):
+            self._side_speech.append((t, doa_world_yaw(angle, head)))
+
+    def _note_known_faces(
+        self, observations: list[FaceObservation], now: float
+    ) -> None:
+        """Remember where faces were seen (room yaw), forgetting places after ``_KNOWN_FACE_S``."""
+        known = [k for k in self._known_faces if now - k[1] <= _KNOWN_FACE_S]
+        for o in observations:
+            yaw = math.atan2(float(o.direction[1]), float(o.direction[0]))
+            known = [
+                k for k in known if _yaws_apart_deg(k[0], yaw) > _KNOWN_FACE_MERGE_DEG
+            ]
+            known.append((yaw, now))
+        self._known_faces = known
+
+    def _face_known_near(self, yaw: float, t: float) -> bool:
+        """Whether a face was seen near room yaw ``yaw`` in the last ``_KNOWN_FACE_S``."""
+        return any(
+            t - seen <= _KNOWN_FACE_S and _yaws_apart_deg(k, yaw) <= _VOICE_MATCH_DEG
+            for k, seen in self._known_faces
+        )
+
+    def _voice_window_takes_over(
+        self, face_direction: NDArray[np.float64], yaw: float, t: float
+    ) -> bool:
+        """Return True once a voice away from the followed face spoke long enough lately."""
+        if (
+            t < self._cooldown_until
+            or _yaw_gap_deg(face_direction, yaw) <= _VOICE_MATCH_DEG
+        ):
+            return False
+        need = (
+            _KNOWN_FACE_NEED_S
+            if "known_faces" in self._changes and self._face_known_near(yaw, t)
+            else _VOICE_WINDOW_NEED_S
+        )
+        agree = math.radians(_VOICE_WINDOW_AGREE_DEG)
+        spoken, last = 0.0, None
+        for u, w in self._side_speech:
+            if u < self._cooldown_until or t - u > _VOICE_WINDOW_S:
+                continue
+            if abs(math.remainder(w - yaw, math.tau)) > agree:
+                continue
+            spoken += (
+                0.1 if last is None else min(u - last, _VOICE_WINDOW_READING_MAX_S)
+            )
+            last = u
+        if spoken < need:
+            return False
+        self._side_speech.clear()
+        self._cooldown_until = t + _VOICE_COOLDOWN_S
+        return True
+
+    def _search_start_pitch(self) -> float:
+        """Pitch a voice search turns at: level, or a little up with ``search_high``."""
+        return _VOICE_SEARCH_START_RAD if "search_high" in self._changes else 0.0
 
     def _voice_takes_over(
         self, face: FaceObservation, heard: tuple[float, float, float]
@@ -737,8 +868,11 @@ class _DetectionWorker:
             for face in faces
         ]
         now = time.monotonic()
+        if "known_faces" in self._changes:
+            self._note_known_faces(observations, now)
         search = self._voice_search
-        tilt_s = _VOICE_LOOK_UP_RAD / _VOICE_LOOK_UP_RAD_S
+        start_pitch = self._search_start_pitch()
+        tilt_s = (_VOICE_LOOK_UP_RAD - start_pitch) / _VOICE_LOOK_UP_RAD_S
         if search is not None and now - search[1] > search[2] + tilt_s + _VOICE_FIND_S:
             # Mute only a voice still talking there (a TV): a person may just have paused.
             voice = self._voice
@@ -762,6 +896,10 @@ class _DetectionWorker:
             if self._voice is not None and now - self._voice[1] < _VOICE_HINT_S
             else None
         )
+        finish_search = "finish_search" in self._changes
+        if finish_search and self._voice_search is not None:
+            # Until the search ends, only a face where it looks is taken.
+            voice_yaw = self._voice_search[0]
         chosen = self._selector.select(observations, width, height, voice_yaw)
         search = self._voice_search
         if (
@@ -776,29 +914,39 @@ class _DetectionWorker:
             if (
                 heard is not None
                 and not heard[3]
-                and self._voice_takes_over(chosen, heard[:3])
+                and (
+                    self._voice_window_takes_over(chosen.direction, heard[0], heard[2])
+                    if "window" in self._changes
+                    else self._voice_takes_over(chosen, heard[:3])
+                )
             ):
                 self._selector.release()
                 self._last_face_time = -math.inf
                 chosen = None
         if chosen is None:
+            search = self._voice_search
             if heard is not None and now - self._last_face_time >= _VOICE_FACE_FIRST_S:
                 yaw = heard[0]
-                if self._voice_search is None:
-                    self._voice_search = (yaw, now, 0.0 if heard[3] else _VOICE_LEVEL_S)
-                _, since, level_s = self._voice_search
-                pitch = min(
-                    _VOICE_LOOK_UP_RAD,
-                    max(0.0, _VOICE_LOOK_UP_RAD_S * (now - since - level_s)),
-                )
-                look = look_at_world_pose(
-                    math.cos(yaw) * math.cos(pitch),
-                    math.sin(yaw) * math.cos(pitch),
-                    math.sin(pitch),
-                )
-                self._publish(detected=False, rotation=look[:3, :3], heard=True)
+                if search is None:
+                    search = (yaw, now, 0.0 if heard[3] else _VOICE_LEVEL_S)
+                    self._voice_search = search
+            elif finish_search and search is not None:
+                # No new speech: the search goes on toward the last voice.
+                yaw = self._voice[0] if self._voice is not None else search[0]
             else:
                 self._publish(detected=False)
+                return
+            _, since, level_s = search
+            pitch = min(
+                _VOICE_LOOK_UP_RAD,
+                start_pitch + max(0.0, _VOICE_LOOK_UP_RAD_S * (now - since - level_s)),
+            )
+            look = look_at_world_pose(
+                math.cos(yaw) * math.cos(pitch),
+                math.sin(yaw) * math.cos(pitch),
+                math.sin(pitch),
+            )
+            self._publish(detected=False, rotation=look[:3, :3], heard=True)
             return
         face = chosen.face
         x_w, y_w, z_w = (float(c) for c in chosen.direction)
