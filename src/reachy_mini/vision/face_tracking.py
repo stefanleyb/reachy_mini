@@ -157,7 +157,13 @@ _VOICE_UP_RAD = 0.2
 # name in REACHY_VOICE_CHANGES (comma-separated, or "all"); none keeps the
 # behaviour above.
 VOICE_CHANGES_ENV = "REACHY_VOICE_CHANGES"
-VOICE_CHANGES = ("window", "known_faces", "finish_search", "search_high")
+VOICE_CHANGES = (
+    "window",
+    "known_faces",
+    "finish_search",
+    "search_high",
+    "window_hears",
+)
 # window: the array flags a person's speech in broken bits (about half of it),
 # so "2 s with no gap over 1.5 s" kept restarting and the robot took 10-100 s to
 # leave a silent face for a talking person. Instead a side voice takes the head
@@ -186,6 +192,10 @@ _KNOWN_FACE_GONE_S = 2.0
 # found by searches were 8-17 deg above level), so the head no longer dips
 # before tilting up.
 _VOICE_SEARCH_START_RAD = math.radians(12.0)
+# window_hears: a side voice also counts as heard once the window holds enough
+# of it (_VOICE_WINDOW_NEED_S, or _KNOWN_FACE_NEED_S at a known face), not
+# only after _VOICE_SUSTAIN_S unbroken: the flags of a short call flicker, so
+# it rarely gives 0.4 s in a row (simulator, measured board model).
 
 
 def voice_changes_from_env() -> frozenset[str]:
@@ -623,9 +633,11 @@ class _DetectionWorker:
         head = self._pose_history.at(t)
         if head is None:
             return None
-        if "window" in self._changes:
+        if self._changes & {"window", "window_hears"}:
             self._note_side_speech(angle, speech, t, head)
         run = self._speech.update(angle, speech, t, head)
+        if run is None and "window_hears" in self._changes:
+            run = self._window_run(t)
         if run is None:
             return None
         muted = self._muted_voice
@@ -696,6 +708,43 @@ class _DetectionWorker:
             for k, seen, _ in self._known_faces
         )
 
+    def _window_need(self, yaw: float, t: float) -> float:
+        """Speech needed in the window from room yaw ``yaw``."""
+        if "known_faces" in self._changes and self._face_known_near(yaw, t):
+            return _KNOWN_FACE_NEED_S
+        return _VOICE_WINDOW_NEED_S
+
+    def _window_speech(
+        self, yaw: float, t: float, since: float
+    ) -> tuple[float, float | None]:
+        """Return (speech s, first reading time) near room yaw ``yaw`` in the window."""
+        agree = math.radians(_VOICE_WINDOW_AGREE_DEG)
+        spoken, first, last = 0.0, None, None
+        for u, w in self._side_speech:
+            if u < since or t - u > _VOICE_WINDOW_S:
+                continue
+            if abs(math.remainder(w - yaw, math.tau)) > agree:
+                continue
+            spoken += (
+                0.1 if last is None else min(u - last, _VOICE_WINDOW_READING_MAX_S)
+            )
+            first = u if first is None else first
+            last = u
+        return spoken, first
+
+    def _window_run(self, t: float) -> tuple[float, float, bool] | None:
+        """Return ``(world yaw, start, False)`` for a side voice the window holds, else None.
+
+        Only on a new side reading, toward that reading.
+        """
+        if not self._side_speech or self._side_speech[-1][0] != t:
+            return None
+        yaw = self._side_speech[-1][1]
+        spoken, first = self._window_speech(yaw, t, -math.inf)
+        if first is None or spoken < self._window_need(yaw, t):
+            return None
+        return yaw, first, False
+
     def _voice_window_takes_over(
         self, face_direction: NDArray[np.float64], yaw: float, t: float
     ) -> bool:
@@ -705,23 +754,8 @@ class _DetectionWorker:
             or _yaw_gap_deg(face_direction, yaw) <= _VOICE_MATCH_DEG
         ):
             return False
-        need = (
-            _KNOWN_FACE_NEED_S
-            if "known_faces" in self._changes and self._face_known_near(yaw, t)
-            else _VOICE_WINDOW_NEED_S
-        )
-        agree = math.radians(_VOICE_WINDOW_AGREE_DEG)
-        spoken, last = 0.0, None
-        for u, w in self._side_speech:
-            if u < self._cooldown_until or t - u > _VOICE_WINDOW_S:
-                continue
-            if abs(math.remainder(w - yaw, math.tau)) > agree:
-                continue
-            spoken += (
-                0.1 if last is None else min(u - last, _VOICE_WINDOW_READING_MAX_S)
-            )
-            last = u
-        if spoken < need:
+        spoken, _ = self._window_speech(yaw, t, self._cooldown_until)
+        if spoken < self._window_need(yaw, t):
             return False
         self._side_speech.clear()
         self._cooldown_until = t + _VOICE_COOLDOWN_S

@@ -1302,3 +1302,55 @@ def test_a_known_place_glimpsed_empty_is_kept(monkeypatch: pytest.MonkeyPatch) -
     for k in range(31, 45):
         worker._note_known_faces([], k / 10, _yaw_pose(60.0))
     assert worker._face_known_near(place, 4.4)
+
+
+def _choppy_call(
+    monkeypatch: pytest.MonkeyPatch, changes: frozenset[str]
+) -> list[TrackingTarget]:
+    """Return targets for a side call flagged in bits: never 0.4 s in a row."""
+    worker, tracker, clock, reading = _voice_worker(monkeypatch, changes)
+    return [
+        _frame(
+            worker,
+            tracker,
+            clock,
+            reading,
+            k / 10,
+            [],
+            _VOICE_60_LEFT if k % 7 < 4 and k < 21 else None,
+        )
+        for k in range(30)
+    ]
+
+
+def test_window_hears_a_choppy_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """1 s of speech in bits counts as a voice with window_hears; never without."""
+    assert not any(t.heard for t in _choppy_call(monkeypatch, frozenset({"window"})))
+    targets = _choppy_call(monkeypatch, frozenset({"window", "window_hears"}))
+    first = next(k for k, t in enumerate(targets) if t.heard)
+    assert 14 <= first <= 15  # in the third bit: 0.4 + 0.45 + 0.15 s
+    yaw = np.radians(60.0)
+    np.testing.assert_allclose(
+        targets[first].rotation[:, 0], [np.cos(yaw), np.sin(yaw), 0.0], atol=1e-6
+    )
+
+
+def test_window_hears_sooner_at_a_known_face(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Where a face was seen, half a second of speech in bits is enough."""
+    changes = frozenset({"window", "window_hears", "known_faces"})
+    worker, tracker, clock, reading = _voice_worker(monkeypatch, changes)
+    worker._known_faces = [(float(np.radians(60.0)), 100.0, None)]
+    targets = [
+        _frame(
+            worker,
+            tracker,
+            clock,
+            reading,
+            k / 10,
+            [],
+            _VOICE_60_LEFT if k % 7 < 4 else None,
+        )
+        for k in range(20)
+    ]
+    first = next(k for k, t in enumerate(targets) if t.heard)
+    assert 7 <= first <= 8  # in the second bit: 0.4 + 0.15 s
