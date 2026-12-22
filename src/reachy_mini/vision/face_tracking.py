@@ -163,6 +163,9 @@ VOICE_CHANGES = (
     "finish_search",
     "search_high",
     "window_hears",
+    "known_aim",
+    "wide_match",
+    "long_search",
 )
 # window: the array flags a person's speech in broken bits (about half of it),
 # so "2 s with no gap over 1.5 s" kept restarting and the robot took 10-100 s to
@@ -200,6 +203,18 @@ _VOICE_SEARCH_START_RAD = math.radians(12.0)
 # made no side turn (0.4 s made 5). Heard starts a search when no face is
 # followed; leaving a followed face still needs the take-over window.
 _WINDOW_HEARS_NEED_S = 0.6
+# known_aim: the array under-reads side voices by 30-45 deg (robot, 2026-12-21),
+# so a voice within _KNOWN_AIM_DEG of a known place sends the head to that place,
+# not to the reading. The place the head is on (the person being left, within
+# _KNOWN_FACE_VIEW_DEG) is left out.
+_KNOWN_AIM_DEG = 45.0
+# wide_match: during a search a face is taken up to _VOICE_WIDE_MATCH_DEG from
+# the search direction on its outer side (away from where the head looked when
+# the search began, the side the array under-reads), _VOICE_MATCH_DEG inside.
+_VOICE_WIDE_MATCH_DEG = 50.0
+# long_search: no level hold (the head tilts up while it turns) and the whole
+# search, turn and tilt included, lasts _VOICE_LONG_SEARCH_S.
+_VOICE_LONG_SEARCH_S = 7.0
 
 
 def voice_changes_from_env() -> frozenset[str]:
@@ -325,6 +340,25 @@ def _yaw_gap_deg(direction: NDArray[np.float64], yaw: float) -> float:
     return _yaws_apart_deg(math.atan2(float(direction[1]), float(direction[0])), yaw)
 
 
+def _matches_voice(
+    direction: NDArray[np.float64], voice_yaw: float, wide_from: float | None = None
+) -> bool:
+    """Whether a face in ``direction`` can be the voice at ``voice_yaw``.
+
+    Within ``_VOICE_MATCH_DEG``; with ``wide_from`` (the head's yaw when the
+    search began), up to ``_VOICE_WIDE_MATCH_DEG`` on the far side of the voice.
+    """
+    gap = _yaw_gap_deg(direction, voice_yaw)
+    if gap <= _VOICE_MATCH_DEG:
+        return True
+    if wide_from is None or gap > _VOICE_WIDE_MATCH_DEG:
+        return False
+    face_yaw = math.atan2(float(direction[1]), float(direction[0]))
+    beyond = math.remainder(face_yaw - voice_yaw, math.tau)
+    away = math.remainder(voice_yaw - wide_from, math.tau)
+    return beyond * away > 0.0
+
+
 class _SpeechRun:
     """Sustained speech, as a level world yaw and whether it is in view.
 
@@ -412,12 +446,14 @@ class Tracker:
         width: int,
         height: int,
         voice_yaw: float | None = None,
+        wide_from: float | None = None,
     ) -> FaceObservation | None:
         """Pick the face to aim at, or None when no plausible target is present.
 
         A new face must clear the size and score gates. With ``voice_yaw`` (a
         recent voice, world yaw) it must be near it instead of clearing the
-        score gate, and the nearest wins rather than the largest.
+        score gate, and the nearest wins rather than the largest. ``wide_from``
+        widens "near" on the voice's far side (see ``_matches_voice``).
         """
         if not observations:
             self._miss()
@@ -433,7 +469,7 @@ class Tracker:
                 candidates = [
                     o
                     for o in sized
-                    if _yaw_gap_deg(o.direction, voice_yaw) <= _VOICE_MATCH_DEG
+                    if _matches_voice(o.direction, voice_yaw, wide_from)
                 ]
             else:
                 candidates = [o for o in sized if o.face.score >= self._acquire_score]
@@ -618,6 +654,10 @@ class _DetectionWorker:
         # known_faces: (world yaw, last seen, in view with no face since) of
         # places where faces were seen.
         self._known_faces: list[tuple[float, float, float | None]] = []
+        # The head's yaw when the current search began, and the raw voice yaw
+        # that leads it (known_aim may aim elsewhere).
+        self._search_from_yaw: float | None = None
+        self._search_voice_yaw: float | None = None
 
     def _hear(self) -> tuple[float, float, float, bool] | None:
         """Return ``(world yaw, run start, time, in view)`` for new sustained speech, else None."""
@@ -711,6 +751,22 @@ class _DetectionWorker:
             t - seen <= _KNOWN_FACE_S and _yaws_apart_deg(k, yaw) <= _VOICE_MATCH_DEG
             for k, seen, _ in self._known_faces
         )
+
+    def _known_aim(self, yaw: float, t: float, leaving_yaw: float | None) -> float:
+        """Return the known place nearest voice yaw ``yaw`` within ``_KNOWN_AIM_DEG``, else ``yaw``."""
+        best: tuple[float, float] | None = None
+        for k, seen, _ in self._known_faces:
+            if t - seen > _KNOWN_FACE_S:
+                continue
+            if (
+                leaving_yaw is not None
+                and _yaws_apart_deg(k, leaving_yaw) <= _KNOWN_FACE_VIEW_DEG
+            ):
+                continue
+            gap = _yaws_apart_deg(k, yaw)
+            if gap <= _KNOWN_AIM_DEG and (best is None or gap < best[0]):
+                best = (gap, k)
+        return yaw if best is None else best[1]
 
     def _window_need(self, yaw: float, t: float) -> float:
         """Speech needed in the window from room yaw ``yaw``."""
@@ -937,18 +993,28 @@ class _DetectionWorker:
             for face in faces
         ]
         now = time.monotonic()
-        if "known_faces" in self._changes:
+        head_yaw = math.atan2(float(head_pose[1, 0]), float(head_pose[0, 0]))
+        if self._changes & {"known_faces", "known_aim"}:
             self._note_known_faces(observations, now, head_pose)
         search = self._voice_search
         start_pitch = self._search_start_pitch()
         tilt_s = (_VOICE_LOOK_UP_RAD - start_pitch) / _VOICE_LOOK_UP_RAD_S
-        if search is not None and now - search[1] > search[2] + tilt_s + _VOICE_FIND_S:
+        long_search = "long_search" in self._changes
+        find_s = (
+            max(0.0, _VOICE_LONG_SEARCH_S - tilt_s) if long_search else _VOICE_FIND_S
+        )
+        if search is not None and now - search[1] > search[2] + tilt_s + find_s:
             # Mute only a voice still talking there (a TV): a person may just have paused.
             voice = self._voice
+            voice_ref = (
+                self._search_voice_yaw
+                if self._search_voice_yaw is not None
+                else search[0]
+            )
             if (
                 voice is not None
                 and now - voice[1] < _VOICE_FIND_S
-                and _yaws_apart_deg(voice[0], search[0]) <= _VOICE_MATCH_DEG
+                and _yaws_apart_deg(voice[0], voice_ref) <= _VOICE_MATCH_DEG
             ):
                 logger.info(
                     "Face tracking: no face toward the voice at %.0f deg, "
@@ -969,12 +1035,19 @@ class _DetectionWorker:
         if finish_search and self._voice_search is not None:
             # Until the search ends, only a face where it looks is taken.
             voice_yaw = self._voice_search[0]
-        chosen = self._selector.select(observations, width, height, voice_yaw)
+        wide_from = (
+            self._search_from_yaw
+            if "wide_match" in self._changes and self._voice_search is not None
+            else None
+        )
+        chosen = self._selector.select(
+            observations, width, height, voice_yaw, wide_from
+        )
         search = self._voice_search
         if (
             chosen is not None
             and search is not None
-            and _yaw_gap_deg(chosen.direction, search[0]) <= _VOICE_MATCH_DEG
+            and _matches_voice(chosen.direction, search[0], wide_from)
         ):
             self._voice_search = None
         if chosen is not None:
@@ -996,12 +1069,30 @@ class _DetectionWorker:
             search = self._voice_search
             if heard is not None and now - self._last_face_time >= _VOICE_FACE_FIRST_S:
                 yaw = heard[0]
+                if "known_aim" in self._changes:
+                    leaving = head_yaw if search is None else self._search_from_yaw
+                    aim = self._known_aim(yaw, now, leaving)
+                    if (
+                        search is not None
+                        and _yaws_apart_deg(aim, search[0]) <= _VOICE_MATCH_DEG
+                    ):
+                        yaw = search[0]  # the same search goes on
+                    else:
+                        yaw = aim
+                        search = None  # a voice elsewhere: a new search
                 if search is None:
-                    search = (yaw, now, 0.0 if heard[3] else _VOICE_LEVEL_S)
+                    hold = 0.0 if heard[3] or long_search else _VOICE_LEVEL_S
+                    search = (yaw, now, hold)
                     self._voice_search = search
+                    self._search_from_yaw = head_yaw
+                self._search_voice_yaw = heard[0]
             elif finish_search and search is not None:
                 # No new speech: the search goes on toward the last voice.
-                yaw = self._voice[0] if self._voice is not None else search[0]
+                yaw = (
+                    search[0]
+                    if "known_aim" in self._changes or self._voice is None
+                    else self._voice[0]
+                )
             else:
                 self._publish(detected=False)
                 return

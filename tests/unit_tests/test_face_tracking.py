@@ -1376,3 +1376,96 @@ def test_a_short_call_does_not_take_the_head_from_a_face(
         for k in range(40)
     ]
     assert all(t.detected and not t.heard for t in targets)
+
+
+def _search_yaw_deg(target: TrackingTarget) -> float:
+    return float(np.degrees(np.arctan2(target.rotation[1, 0], target.rotation[0, 0])))
+
+
+def _call_toward(
+    monkeypatch: pytest.MonkeyPatch,
+    changes: frozenset[str],
+    known_deg: list[float],
+    voice_deg: float,
+) -> float:
+    """Yaw the head searches toward for a voice read at ``voice_deg``, places known at ``known_deg``."""
+    worker, tracker, clock, reading = _voice_worker(monkeypatch, changes)
+    worker._known_faces = [(float(np.radians(k)), 100.0, None) for k in known_deg]
+    angle = float(np.radians(90.0 - voice_deg))
+    for k in range(8):
+        target = _frame(worker, tracker, clock, reading, k / 10, [], angle)
+    assert target.heard
+    return _search_yaw_deg(target)
+
+
+def test_known_aim_turns_to_the_known_place(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A voice read 30 deg short of a known person sends the head to that person."""
+    on = frozenset({"known_aim"})
+    assert _call_toward(monkeypatch, frozenset(), [75.0], 45.0) == pytest.approx(45.0)
+    assert _call_toward(monkeypatch, on, [75.0], 45.0) == pytest.approx(75.0)
+    # The nearest place wins; the place the head is on (0 deg) is left out.
+    assert _call_toward(monkeypatch, on, [75.0, 110.0], 40.0) == pytest.approx(75.0)
+    # 10 deg is nearer the voice but is where the head is now (the person being left).
+    assert _call_toward(monkeypatch, on, [10.0, 75.0], 40.0) == pytest.approx(75.0)
+    # Too far from any known place: the reading, as before.
+    assert _call_toward(monkeypatch, on, [100.0], 45.0) == pytest.approx(45.0)
+
+
+def _face_during_search(
+    monkeypatch: pytest.MonkeyPatch, changes: frozenset[str], face_deg: float
+) -> bool:
+    """Whether a face at ``face_deg`` is taken by a search toward a voice read at 60 deg."""
+    worker, tracker, clock, reading = _voice_worker(monkeypatch, changes)
+    for k in range(8):
+        target = _frame(worker, tracker, clock, reading, k / 10, [], _VOICE_60_LEFT)
+    assert target.heard
+    face = _face_at_pixel(50.0)  # straight ahead of the head
+    target = _frame(worker, tracker, clock, reading, 0.8, [face], None, face_deg)
+    return target.detected
+
+
+def test_wide_match_takes_a_face_beyond_the_voice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """40 deg beyond the voice (side the array under-reads) is taken; 40 deg inside is not."""
+    plain = frozenset({"finish_search"})
+    wide = frozenset({"finish_search", "wide_match"})
+    assert not _face_during_search(monkeypatch, plain, 100.0)
+    assert _face_during_search(monkeypatch, wide, 100.0)
+    assert not _face_during_search(monkeypatch, wide, 20.0)
+    assert not _face_during_search(monkeypatch, wide, 115.0)  # 55 deg: too far
+    assert _face_during_search(monkeypatch, plain, 85.0)  # within 30 deg, as before
+
+
+def _search_frames(
+    monkeypatch: pytest.MonkeyPatch, changes: frozenset[str]
+) -> list[TrackingTarget]:
+    """0.7 s of speech from 60 deg left, no face, then silence for 10 s."""
+    worker, tracker, clock, reading = _voice_worker(monkeypatch, changes)
+    return [
+        _frame(
+            worker,
+            tracker,
+            clock,
+            reading,
+            k / 10,
+            [],
+            _VOICE_60_LEFT if k < 7 else None,
+        )
+        for k in range(110)
+    ]
+
+
+def test_long_search_tilts_at_once_and_lasts_7_s(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No hold at 12 deg: the head rises while it turns, and looks for 7 s in all."""
+    base = frozenset({"finish_search", "search_high"})
+    short = [k for k, t in enumerate(_search_frames(monkeypatch, base)) if t.heard]
+    targets = _search_frames(monkeypatch, base | {"long_search"})
+    heard = [k for k, t in enumerate(targets) if t.heard]
+    assert heard == list(range(heard[0], heard[-1] + 1))
+    assert 40 <= short[-1] - short[0] <= 43  # 1.5 + 0.65 + 2 s, as before
+    assert 69 <= heard[-1] - heard[0] <= 72  # 7 s
+    assert _pitch_deg(targets[heard[0] + 3]) > 15.0  # already rising
+    assert _pitch_deg(targets[heard[0] + 10]) == pytest.approx(25.0)
