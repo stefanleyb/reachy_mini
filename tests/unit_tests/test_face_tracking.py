@@ -1154,7 +1154,7 @@ def _steady_speech_takeover(
     """Frame at which steady side speech takes the head, a face known at ``known_deg``."""
     worker, tracker, clock, reading = _voice_worker(monkeypatch, changes)
     if known_deg is not None:
-        worker._known_faces = [(float(np.radians(known_deg)), 100.0)]
+        worker._known_faces = [(float(np.radians(known_deg)), 100.0, None)]
     silent = _face_at_pixel(50.0)
     for k in range(40):
         target = _frame(
@@ -1180,8 +1180,9 @@ def test_known_face_makes_a_voice_take_the_head_sooner(
 def test_known_faces_are_merged_and_forgotten(monkeypatch: pytest.MonkeyPatch) -> None:
     """One place per 20 degrees; a place unseen for 5 min is forgotten."""
     worker, *_ = _voice_worker(monkeypatch, frozenset({"known_faces"}))
-    worker._note_known_faces([_seen(_BIG, 60.0)], 0.0)
-    worker._note_known_faces([_seen(_BIG, 70.0)], 10.0)
+    away = _yaw_pose(-90.0)  # the places stay out of view
+    worker._note_known_faces([_seen(_BIG, 60.0)], 0.0, away)
+    worker._note_known_faces([_seen(_BIG, 70.0)], 10.0, away)
     assert len(worker._known_faces) == 1
     assert worker._face_known_near(float(np.radians(80.0)), 10.0)
     assert worker._face_known_near(float(np.radians(70.0)), 310.0)
@@ -1268,3 +1269,36 @@ def test_faces_in_view_but_not_followed_are_known(
     # The head turns away: that place stays known for 5 min.
     _frame(worker, tracker, clock, reading, 60.0, [], None, 90.0)
     assert worker._face_known_near(float(np.radians(-25.0)), clock.now)
+
+
+def test_a_known_place_seen_empty_is_forgotten(monkeypatch: pytest.MonkeyPatch) -> None:
+    """In view with no face for 2 s, a place is forgotten; out of view, it is kept."""
+    worker, *_ = _voice_worker(monkeypatch, frozenset({"known_faces"}))
+    place = float(np.radians(60.0))
+    worker._note_known_faces([_seen(_BIG, 60.0)], 0.0, _yaw_pose(0.0))
+    # Out of view (head straight, place 60 deg away): kept however long.
+    for k in range(1, 50):
+        worker._note_known_faces([], k / 10, _yaw_pose(0.0))
+    assert worker._face_known_near(place, 4.9)
+    # In view (head 50 deg left) and empty: kept for under 2 s, then forgotten.
+    for k in range(50, 69):
+        worker._note_known_faces([], k / 10, _yaw_pose(50.0))
+    assert worker._face_known_near(place, 6.8)
+    worker._note_known_faces([], 7.0, _yaw_pose(50.0))
+    assert not worker._face_known_near(place, 7.0)
+
+
+def test_a_known_place_glimpsed_empty_is_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Passing over a place (under 2 s in view) or finding the face again keeps it."""
+    worker, *_ = _voice_worker(monkeypatch, frozenset({"known_faces"}))
+    place = float(np.radians(60.0))
+    worker._note_known_faces([_seen(_BIG, 60.0)], 0.0, _yaw_pose(0.0))
+    for k in range(1, 15):  # 1.4 s in view, empty
+        worker._note_known_faces([], k / 10, _yaw_pose(60.0))
+    worker._note_known_faces([], 1.5, _yaw_pose(0.0))  # out of view: count reset
+    for k in range(16, 30):
+        worker._note_known_faces([], k / 10, _yaw_pose(60.0))
+    worker._note_known_faces([_seen(_BIG, 60.0)], 3.0, _yaw_pose(60.0))  # found again
+    for k in range(31, 45):
+        worker._note_known_faces([], k / 10, _yaw_pose(60.0))
+    assert worker._face_known_near(place, 4.4)

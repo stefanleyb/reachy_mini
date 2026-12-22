@@ -171,9 +171,13 @@ _VOICE_WINDOW_READING_MAX_S = 0.15
 # known_faces: with the window, a voice within _VOICE_MATCH_DEG of where a face
 # was seen in the last _KNOWN_FACE_S needs only _KNOWN_FACE_NEED_S: someone is
 # known to be there. Faces closer than _KNOWN_FACE_MERGE_DEG are one place.
+# A place within _KNOWN_FACE_VIEW_DEG of where the head looks, with no face
+# there for _KNOWN_FACE_GONE_S, is forgotten: the person has left.
 _KNOWN_FACE_S = 300.0
 _KNOWN_FACE_NEED_S = 0.5
 _KNOWN_FACE_MERGE_DEG = 20.0
+_KNOWN_FACE_VIEW_DEG = 25.0
+_KNOWN_FACE_GONE_S = 2.0
 # finish_search: once a voice leads the head, the search (turn, tilt up, find)
 # runs to its end with no more speech needed. Without it, the search moves only
 # while a side voice keeps coming in; facing the talker makes their voice "ahead"
@@ -597,8 +601,9 @@ class _DetectionWorker:
             )
         # window: speech readings from aside, (time, world yaw).
         self._side_speech: deque[tuple[float, float]] = deque()
-        # known_faces: (world yaw, last seen) of places where faces were seen.
-        self._known_faces: list[tuple[float, float]] = []
+        # known_faces: (world yaw, last seen, in view with no face since) of
+        # places where faces were seen.
+        self._known_faces: list[tuple[float, float, float | None]] = []
 
     def _hear(self) -> tuple[float, float, float, bool] | None:
         """Return ``(world yaw, run start, time, in view)`` for new sustained speech, else None."""
@@ -647,23 +652,48 @@ class _DetectionWorker:
             self._side_speech.append((t, doa_world_yaw(angle, head)))
 
     def _note_known_faces(
-        self, observations: list[FaceObservation], now: float
+        self,
+        observations: list[FaceObservation],
+        now: float,
+        head_pose: NDArray[np.float64],
     ) -> None:
-        """Remember where faces were seen (room yaw), forgetting places after ``_KNOWN_FACE_S``."""
-        known = [k for k in self._known_faces if now - k[1] <= _KNOWN_FACE_S]
-        for o in observations:
-            yaw = math.atan2(float(o.direction[1]), float(o.direction[0]))
+        """Remember where faces are seen (room yaw); forget places left empty.
+
+        A place is forgotten ``_KNOWN_FACE_S`` after its face was last seen, or
+        once it has been in view (within ``_KNOWN_FACE_VIEW_DEG`` of the head's
+        yaw) with no face for ``_KNOWN_FACE_GONE_S``.
+        """
+        head_yaw = math.atan2(float(head_pose[1, 0]), float(head_pose[0, 0]))
+        seen = [
+            math.atan2(float(o.direction[1]), float(o.direction[0]))
+            for o in observations
+        ]
+        known: list[tuple[float, float, float | None]] = []
+        for yaw, last, empty_since in self._known_faces:
+            if now - last > _KNOWN_FACE_S:
+                continue
+            if any(_yaws_apart_deg(yaw, f) <= _KNOWN_FACE_MERGE_DEG for f in seen):
+                continue  # seen again: replaced below
+            if _yaws_apart_deg(yaw, head_yaw) <= _KNOWN_FACE_VIEW_DEG:
+                if empty_since is None:
+                    empty_since = now
+                elif now - empty_since >= _KNOWN_FACE_GONE_S:
+                    continue
+            else:
+                empty_since = None
+            known.append((yaw, last, empty_since))
+        for f in seen:
             known = [
-                k for k in known if _yaws_apart_deg(k[0], yaw) > _KNOWN_FACE_MERGE_DEG
+                k for k in known if _yaws_apart_deg(k[0], f) > _KNOWN_FACE_MERGE_DEG
             ]
-            known.append((yaw, now))
+            known.append((f, now, None))
         self._known_faces = known
 
     def _face_known_near(self, yaw: float, t: float) -> bool:
         """Whether a face was seen near room yaw ``yaw`` in the last ``_KNOWN_FACE_S``."""
         return any(
             t - seen <= _KNOWN_FACE_S and _yaws_apart_deg(k, yaw) <= _VOICE_MATCH_DEG
-            for k, seen in self._known_faces
+            for k, seen, _ in self._known_faces
         )
 
     def _voice_window_takes_over(
@@ -869,7 +899,7 @@ class _DetectionWorker:
         ]
         now = time.monotonic()
         if "known_faces" in self._changes:
-            self._note_known_faces(observations, now)
+            self._note_known_faces(observations, now, head_pose)
         search = self._voice_search
         start_pitch = self._search_start_pitch()
         tilt_s = (_VOICE_LOOK_UP_RAD - start_pitch) / _VOICE_LOOK_UP_RAD_S
