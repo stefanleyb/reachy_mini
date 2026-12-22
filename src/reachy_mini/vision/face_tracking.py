@@ -192,10 +192,14 @@ _KNOWN_FACE_GONE_S = 2.0
 # found by searches were 8-17 deg above level), so the head no longer dips
 # before tilting up.
 _VOICE_SEARCH_START_RAD = math.radians(12.0)
-# window_hears: a side voice also counts as heard once the window holds enough
-# of it (_VOICE_WINDOW_NEED_S, or _KNOWN_FACE_NEED_S at a known face), not
-# only after _VOICE_SUSTAIN_S unbroken: the flags of a short call flicker, so
-# it rarely gives 0.4 s in a row (simulator, measured board model).
+# window_hears: a side voice also counts as heard once the window holds
+# _WINDOW_HEARS_NEED_S of it (_KNOWN_FACE_NEED_S at a known face), not only
+# after _VOICE_SUSTAIN_S unbroken: the flags of a short call flicker, so it
+# rarely gives 0.4 s in a row. A 1.5 s call by a real voice on a Wireless (11 Dec) held
+# 0.45-0.9 s of side speech; on 14 min of silence and robot noise, 0.6 s
+# made no side turn (0.4 s made 5). Heard starts a search when no face is
+# followed; leaving a followed face still needs the take-over window.
+_WINDOW_HEARS_NEED_S = 0.6
 
 
 def voice_changes_from_env() -> frozenset[str]:
@@ -741,7 +745,8 @@ class _DetectionWorker:
             return None
         yaw = self._side_speech[-1][1]
         spoken, first = self._window_speech(yaw, t, -math.inf)
-        if first is None or spoken < self._window_need(yaw, t):
+        need = min(_WINDOW_HEARS_NEED_S, self._window_need(yaw, t))
+        if first is None or spoken < need:
             return None
         return yaw, first, False
 

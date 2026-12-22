@@ -1324,11 +1324,11 @@ def _choppy_call(
 
 
 def test_window_hears_a_choppy_call(monkeypatch: pytest.MonkeyPatch) -> None:
-    """1 s of speech in bits counts as a voice with window_hears; never without."""
+    """0.6 s of speech in bits counts as a voice with window_hears; never without."""
     assert not any(t.heard for t in _choppy_call(monkeypatch, frozenset({"window"})))
     targets = _choppy_call(monkeypatch, frozenset({"window", "window_hears"}))
     first = next(k for k, t in enumerate(targets) if t.heard)
-    assert 14 <= first <= 15  # in the third bit: 0.4 + 0.45 + 0.15 s
+    assert first == 8  # in the second bit: 0.4 + 0.15 + 0.1 s
     yaw = np.radians(60.0)
     np.testing.assert_allclose(
         targets[first].rotation[:, 0], [np.cos(yaw), np.sin(yaw), 0.0], atol=1e-6
@@ -1353,4 +1353,26 @@ def test_window_hears_sooner_at_a_known_face(monkeypatch: pytest.MonkeyPatch) ->
         for k in range(20)
     ]
     first = next(k for k, t in enumerate(targets) if t.heard)
-    assert 7 <= first <= 8  # in the second bit: 0.4 + 0.15 s
+    assert first == 7  # in the second bit: 0.4 + 0.15 s (0.5 s needed)
+
+
+def test_a_short_call_does_not_take_the_head_from_a_face(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Heard at 0.6 s, a call still needs 1 s in the window to leave a followed face."""
+    changes = frozenset({"window", "window_hears"})
+    worker, tracker, clock, reading = _voice_worker(monkeypatch, changes)
+    silent = _face_at_pixel(50.0)
+    targets = [
+        _frame(
+            worker,
+            tracker,
+            clock,
+            reading,
+            k / 10,
+            [silent],
+            _VOICE_60_LEFT if k % 7 < 4 and k < 9 else None,
+        )
+        for k in range(40)
+    ]
+    assert all(t.detected and not t.heard for t in targets)
